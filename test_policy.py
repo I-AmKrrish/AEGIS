@@ -242,6 +242,59 @@ class PolicyEngineTests(unittest.TestCase):
         )
         self.assertEqual(res["action"], "withdraw")
 
+    def test_active_pending_proposal_is_retained_not_recreated(self):
+        outlook = [
+            {"date": f"2026-11-0{i+1}", "shortwave_radiation_sum_kwh_m2": 3.0, "precipitation_sum_mm": 5.0, "precipitation_probability_max": 80}
+            for i in range(5)
+        ]
+        first = evaluate_policy(
+            current_mode="balanced",
+            mode_control="auto",
+            battery_soc=60.0,
+            h2_level=60.0,
+            daily_outlook=outlook,
+            current_weather={},
+            config=self.config,
+        )
+        self.assertEqual(first["action"], "create")
+        active = first["proposal"].to_dict()
+
+        second = evaluate_policy(
+            current_mode="balanced",
+            mode_control="auto",
+            battery_soc=60.5,
+            h2_level=60.0,
+            daily_outlook=outlook,
+            current_weather={},
+            config=self.config,
+            active_proposal=active,
+        )
+        self.assertEqual(second["action"], "retain")
+        self.assertIsNone(second["proposal"])
+
+    def test_active_eco_proposal_withdrawn_when_escalating_to_boost(self):
+        active_eco = {
+            "id": "eco-prop-id",
+            "target_mode": "eco",
+            "status": "pending",
+            "expires_at": (utc_now() + timedelta(hours=1)).isoformat(),
+        }
+        boost_outlook = [
+            {"date": f"2026-11-0{i+1}", "shortwave_radiation_sum_kwh_m2": 2.5, "precipitation_sum_mm": 10.0, "precipitation_probability_max": 85}
+            for i in range(4)
+        ]
+        res = evaluate_policy(
+            current_mode="balanced",
+            mode_control="auto",
+            battery_soc=65.0,
+            h2_level=60.0,
+            daily_outlook=boost_outlook,
+            current_weather={},
+            config=self.config,
+            active_proposal=active_eco,
+        )
+        self.assertEqual(res["action"], "withdraw")
+
 
 if __name__ == "__main__":
     unittest.main()

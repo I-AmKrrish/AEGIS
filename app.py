@@ -194,13 +194,16 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
 
         active_proposal = state.get("pending_decision")
 
-        # Get last declined decision for decline cooldown rule
-        last_declined_row = db.execute(
-            "SELECT target_mode, payload, responded_at FROM decisions WHERE status='declined' ORDER BY responded_at DESC LIMIT 1"
-        ).fetchone()
-        last_declined = None
-        if last_declined_row:
-            dec_payload = json.loads(last_declined_row["payload"])
+        # Get most recent declined decision per target_mode for decline cooldown rule
+        declined_rows = db.execute(
+            "SELECT target_mode, payload, responded_at FROM decisions WHERE status='declined' ORDER BY responded_at DESC"
+        ).fetchall()
+        last_declined: dict[str, dict[str, Any]] = {}
+        for row in declined_rows:
+            t_mode = row["target_mode"]
+            if t_mode in last_declined:
+                continue
+            dec_payload = json.loads(row["payload"])
             bad_days = dec_payload.get("bad_days")
             if bad_days is None:
                 for r in dec_payload.get("reasons", []):
@@ -213,9 +216,9 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 bad_days = 0
 
             h2_level = dec_payload.get("h2_level_at_proposal", state.get("h2_level", 100.0))
-            last_declined = {
-                "target_mode": last_declined_row["target_mode"],
-                "declined_at": last_declined_row["responded_at"],
+            last_declined[t_mode] = {
+                "target_mode": t_mode,
+                "declined_at": row["responded_at"],
                 "bad_days": int(bad_days),
                 "h2_level": float(h2_level),
             }
@@ -303,28 +306,51 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     def state_response(db: sqlite3.Connection) -> dict[str, Any]:
         state = load_state(db)
         state["weather_provider_configured"] = bool(app.config.get("OPENWEATHER_API_KEY"))
+        state_dirty = False
+        now = utc_now()
+
+        # Expire pending_decision if its expires_at has passed
+        pending = state.get("pending_decision")
+        if pending and pending.get("status") == "pending" and pending.get("expires_at"):
+            try:
+                exp_dt = datetime.fromisoformat(pending["expires_at"].replace("Z", "+00:00"))
+                if now >= exp_dt:
+                    p_id = pending.get("id")
+                    if p_id:
+                        db.execute("UPDATE decisions SET status='expired', responded_at=? WHERE id=?", (now.isoformat(), p_id))
+                    state["pending_decision"] = None
+                    state_dirty = True
+            except ValueError:
+                pass
 
         last_telem = state.get("last_telemetry_at")
         if last_telem:
             try:
                 telem_dt = datetime.fromisoformat(last_telem.replace("Z", "+00:00"))
-                age_s = (utc_now() - telem_dt).total_seconds()
+                age_s = (now - telem_dt).total_seconds()
                 is_connected = (age_s <= cfg.telemetry_stale_seconds)
                 state["simulink_connected"] = is_connected
+                has_offline_alert = any(a.get("key") == "simulink:offline" for a in state.get("alerts", []))
                 if not is_connected:
-                    add_alert(
-                        state,
-                        "warn",
-                        "Simulink telemetry offline",
-                        f"No telemetry received for {age_s:.0f} seconds (limit {cfg.telemetry_stale_seconds:.0f}s).",
-                        key="simulink:offline",
-                    )
-                else:
+                    if not has_offline_alert:
+                        add_alert(
+                            state,
+                            "warn",
+                            "Simulink telemetry offline",
+                            f"No telemetry received for {age_s:.0f} seconds (limit {cfg.telemetry_stale_seconds:.0f}s).",
+                            key="simulink:offline",
+                        )
+                        state_dirty = True
+                elif has_offline_alert:
                     state["alerts"] = [a for a in state["alerts"] if a.get("key") != "simulink:offline"]
+                    state_dirty = True
             except Exception:
                 state["simulink_connected"] = False
         else:
             state["simulink_connected"] = False
+
+        if state_dirty:
+            save_state(state, db)
 
         outlook_row = db.execute("SELECT payload FROM weather_outlook WHERE id=1").fetchone()
         outlook = json.loads(outlook_row["payload"]) if outlook_row else None
@@ -455,6 +481,8 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 ).fetchone()
                 if cmd_row:
                     load_limit = json.loads(cmd_row["payload"]).get("parameters", {}).get("load_limit_w")
+                if load_limit is None:
+                    load_limit = state.get("active_setpoints", {}).get("load_limit_w")
             params = get_mode_parameters(mode, load_limit, cfg)
             return jsonify({
                 "mode": mode,
@@ -812,6 +840,19 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             now_iso = now.isoformat()
             target_mode = row["target_mode"]
             decision_payload = json.loads(row["payload"])
+
+            # Reject expired proposals
+            if row["expires_at"]:
+                try:
+                    exp_dt = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+                    if now >= exp_dt:
+                        db.execute("UPDATE decisions SET status='expired', responded_at=? WHERE id=?", (now_iso, decision_id))
+                        if state.get("pending_decision") and state["pending_decision"].get("id") == decision_id:
+                            state["pending_decision"] = None
+                        save_state(state, db)
+                        return jsonify({"error": "pending decision has expired"}), 410
+                except ValueError:
+                    pass
 
             if approve:
                 db.execute("UPDATE decisions SET status='approved', responded_at=? WHERE id=?", (now_iso, decision_id))

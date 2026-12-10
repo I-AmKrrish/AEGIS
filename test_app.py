@@ -237,6 +237,46 @@ class AegisApiTests(unittest.TestCase):
             self.assertEqual(res_direct.status_code, 200)
             self.assertIn("text/html", res_direct.mimetype)
 
+    def test_repeated_telemetry_retains_same_pending_decision_id(self):
+        base = datetime.now(timezone.utc)
+        forecast = [
+            {"timestamp": (base + timedelta(days=i)).isoformat(), "temp": 24, "pop": 90, "clouds": 95, "rain_mm_3h": 8, "wind_kmh": 15}
+            for i in range(4)
+        ]
+        self.client.post("/api/weather", json={"weather": {"clouds": 95}, "forecast": forecast})
+        first = self.client.post("/api/simulink/telemetry", json={"battery_soc": 65.0, "h2_level": 50.0}).get_json()
+        first_id = first["state"]["pending_decision"]["id"]
+        first_alerts = len(first["state"]["alerts"])
+
+        for soc in (64.8, 64.5, 64.2):
+            nxt = self.client.post("/api/simulink/telemetry", json={"battery_soc": soc, "h2_level": 50.0}).get_json()
+            self.assertEqual(nxt["state"]["pending_decision"]["id"], first_id)
+            self.assertEqual(len(nxt["state"]["alerts"]), first_alerts)
+
+        decisions = self.client.get("/api/history/decisions").get_json()["items"]
+        self.assertEqual(len(decisions), 1)
+
+    def test_expired_decision_cannot_be_approved(self):
+        base = datetime.now(timezone.utc)
+        forecast = [
+            {"timestamp": (base + timedelta(days=i)).isoformat(), "temp": 24, "pop": 90, "clouds": 95, "rain_mm_3h": 8, "wind_kmh": 15}
+            for i in range(4)
+        ]
+        self.client.post("/api/weather", json={"weather": {"clouds": 95}, "forecast": forecast})
+        state = self.client.post("/api/simulink/telemetry", json={"battery_soc": 65.0, "h2_level": 50.0}).get_json()["state"]
+        dec_id = state["pending_decision"]["id"]
+
+        past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        with self.app.app_context():
+            import sqlite3
+            conn = sqlite3.connect(self.app.config["DATABASE"])
+            conn.execute("UPDATE decisions SET expires_at=? WHERE id=?", (past, dec_id))
+            conn.commit()
+            conn.close()
+
+        resp = self.client.post(f"/api/decisions/{dec_id}/respond", json={"approve": True})
+        self.assertEqual(resp.status_code, 410)
+
 
 if __name__ == "__main__":
     unittest.main()

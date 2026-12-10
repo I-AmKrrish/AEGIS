@@ -216,10 +216,18 @@ def is_in_decline_cooldown(
     """Check if re-proposing target_mode is prevented by decline cooldown,
     unless situation has worsened materially.
     """
-    if not last_declined or last_declined.get("target_mode") != target_mode:
+    if not last_declined:
         return False
 
-    declined_at_str = last_declined.get("declined_at")
+    if "target_mode" in last_declined:
+        record = last_declined if last_declined.get("target_mode") == target_mode else None
+    else:
+        record = last_declined.get(target_mode)
+
+    if not record:
+        return False
+
+    declined_at_str = record.get("declined_at")
     if not declined_at_str:
         return False
 
@@ -234,12 +242,12 @@ def is_in_decline_cooldown(
 
     # Check if situation has worsened materially:
     # 1. Bad window became longer
-    declined_bad_days = int(last_declined.get("bad_days", 0))
+    declined_bad_days = int(record.get("bad_days", 0))
     if curr_bad_days > declined_bad_days:
         return False  # Worsened materially -> can re-propose
 
     # 2. Hydrogen tank dropped materially (> 10% lower than when declined)
-    declined_h2 = float(last_declined.get("h2_level", 100.0))
+    declined_h2 = float(record.get("h2_level", 100.0))
     if (declined_h2 - curr_h2_level) >= 10.0:
         return False  # Worsened materially -> can re-propose
 
@@ -292,6 +300,63 @@ def evaluate_policy(
     # Rain indicators
     has_high_rain_day = any(d.precipitation_probability_max >= config.eco_rain_prob_pct for d in daily_energy[:3])
     mild_low_sun_day = any(d.is_low_sun for d in daily_energy[:3])
+
+    # -------------------------------------------------------------
+    # Case 0: Evaluate existing active pending proposal FIRST
+    # -------------------------------------------------------------
+    # Prevents overwriting an already-pending proposal with a new ID
+    # on every incoming telemetry tick while conditions remain valid.
+    if active_proposal and active_proposal.get("status") == "pending":
+        target = active_proposal.get("target_mode")
+        should_withdraw = False
+        withdraw_reason = ""
+
+        exp_str = active_proposal.get("expires_at")
+        if exp_str:
+            try:
+                exp_dt = datetime.fromisoformat(exp_str.replace("Z", "+00:00"))
+                if now >= exp_dt:
+                    return {"proposal": None, "action": "expire", "reason": "Proposal expired."}
+            except ValueError:
+                pass
+
+        if target == "boost":
+            if not has_qualifying_bad_run:
+                should_withdraw = True
+                withdraw_reason = "Bad weather conditions in forecast cleared."
+            elif h2_level >= config.h2_boost_threshold_pct:
+                should_withdraw = True
+                withdraw_reason = f"Hydrogen tank reached {h2_level:.0f}%."
+            elif current_mode == "boost":
+                should_withdraw = True
+                withdraw_reason = "System already switched to Boost mode."
+
+        elif target == "eco":
+            if has_qualifying_bad_run and h2_level < config.h2_boost_threshold_pct:
+                should_withdraw = True
+                withdraw_reason = "Forecast worsened to prolonged low sun; escalating assessment."
+            elif not (has_high_rain_day or mild_low_sun_day):
+                should_withdraw = True
+                withdraw_reason = "Weather forecast cleared."
+            elif current_mode != "balanced":
+                should_withdraw = True
+                withdraw_reason = f"Current mode is now {current_mode}."
+
+        elif target == "balanced":
+            if has_qualifying_bad_run or has_high_rain_day:
+                should_withdraw = True
+                withdraw_reason = "Forecast worsened with new bad weather."
+            elif h2_level < config.h2_return_target_pct:
+                should_withdraw = True
+                withdraw_reason = f"Hydrogen tank decreased below {config.h2_return_target_pct:.0f}%."
+            elif current_mode == "balanced":
+                should_withdraw = True
+                withdraw_reason = "System is already in Balanced mode."
+
+        if should_withdraw:
+            return {"proposal": None, "action": "withdraw", "reason": withdraw_reason}
+
+        return {"proposal": None, "action": "retain", "reason": "Active proposal remains valid."}
 
     # -------------------------------------------------------------
     # Case A: Check conditions for BOOST proposal
@@ -411,58 +476,5 @@ def evaluate_policy(
                 status="pending",
             )
             return {"proposal": proposal, "action": "create", "reason": "Return to Balanced conditions satisfied."}
-
-    # -------------------------------------------------------------
-    # Case D: Check if active proposal should be WITHDRAWN
-    # -------------------------------------------------------------
-    if active_proposal and active_proposal.get("status") == "pending":
-        target = active_proposal.get("target_mode")
-        should_withdraw = False
-        withdraw_reason = ""
-
-        # Check expiry
-        exp_str = active_proposal.get("expires_at")
-        if exp_str:
-            try:
-                exp_dt = datetime.fromisoformat(exp_str.replace("Z", "+00:00"))
-                if now >= exp_dt:
-                    return {"proposal": None, "action": "expire", "reason": "Proposal expired."}
-            except ValueError:
-                pass
-
-        if target == "boost":
-            if not has_qualifying_bad_run:
-                should_withdraw = True
-                withdraw_reason = "Bad weather conditions in forecast cleared."
-            elif h2_level >= config.h2_boost_threshold_pct:
-                should_withdraw = True
-                withdraw_reason = f"Hydrogen tank reached {h2_level:.0f}%."
-            elif current_mode == "boost":
-                should_withdraw = True
-                withdraw_reason = "System already switched to Boost mode."
-
-        elif target == "eco":
-            if not (has_high_rain_day or mild_low_sun_day):
-                should_withdraw = True
-                withdraw_reason = "Weather forecast cleared."
-            elif current_mode != "balanced":
-                should_withdraw = True
-                withdraw_reason = f"Current mode is now {current_mode}."
-
-        elif target == "balanced":
-            if has_qualifying_bad_run or has_high_rain_day:
-                should_withdraw = True
-                withdraw_reason = "Forecast worsened with new bad weather."
-            elif h2_level < config.h2_return_target_pct:
-                should_withdraw = True
-                withdraw_reason = f"Hydrogen tank decreased below {config.h2_return_target_pct:.0f}%."
-            elif current_mode == "balanced":
-                should_withdraw = True
-                withdraw_reason = "System is already in Balanced mode."
-
-        if should_withdraw:
-            return {"proposal": None, "action": "withdraw", "reason": withdraw_reason}
-
-        return {"proposal": None, "action": "retain", "reason": "Active proposal remains valid."}
 
     return {"proposal": None, "action": "none", "reason": "No policy change required."}
