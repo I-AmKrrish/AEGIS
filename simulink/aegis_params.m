@@ -1,0 +1,13 @@
+A_PV = 1.0;
+ETA_PV = 0.20;
+LOAD_NOM = 100;
+BATT_WH = 1800;
+H2_WH = 2400;
+ETA_EL = 0.70;
+ETA_FC = 0.50;
+SOC_LOW = 20;
+SOC_FLOOR = 5;
+P_EL_MAX = 150;
+SOC0 = 60;
+H2_0 = 50;
+START_H = 8;

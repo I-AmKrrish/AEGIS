@@ -35,3 +35,9 @@ slprj/
 *.slx.autosave
 *.slxc
 *.asv
+
+slprj/
+*.slxc
+*.asv
+*.autosave
+*.sqlite3*
